@@ -10,7 +10,7 @@ It does three things and nothing else:
 |---|---|
 | `link_my_whatsapp` | Gives an 8-character code to type on the phone under WhatsApp > Linked devices > Link a device > "Link with phone number instead". Call again to see whether the link is done. |
 | `my_whatsapp_groups` | Lists the person's group names and member counts, best match first. |
-| `send_to_whatsapp_group` | Sends one text message to one group, by its name. Refuses when the name matches several groups, when the same message went to the same group in the last 15 minutes, or when the group isn't allowed. |
+| `send_to_whatsapp_group` | Sends one text message to one group, named in `to` exactly as `my_whatsapp_groups` lists it. Refuses when the name matches several groups, when the same message went to the same group in the last 15 minutes, or when the group isn't allowed. |
 
 It never reads messages, never messages anyone one to one, and never changes a group.
 

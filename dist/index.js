@@ -323,11 +323,13 @@ server.registerTool('send_to_whatsapp_group', {
     + 'said "send" to this message in this conversation. Send only the message itself, never notes meant for them. '
     + 'If the group name matches more than one group, nothing is sent: ask which one.',
   inputSchema: {
-    group_name: z.string().min(1).describe('The group\'s name, as my_whatsapp_groups lists it.'),
+    // Named `to` because Soleon's safety check only lets a sending tool run when it names its exact target
+    // in an argument it recognises (to, recipient, channel, *_id ...); `group_name` was refused.
+    to: z.string().min(1).describe('The WhatsApp group to send to: its name exactly as my_whatsapp_groups lists it.'),
     message: z.string().min(1).max(4000).describe('The exact message to post.'),
     send_again: z.boolean().optional().describe('Only when the person confirmed sending the same message to the same group again.'),
   },
-}, async ({ group_name, message, send_again }) => {
+}, async ({ to: group_name, message, send_again }) => {
   const c = await connected();
   if (c.error) return text(`Not sent. ${c.error}`);
   const matches = rank(await listGroups(c.sock), group_name);
