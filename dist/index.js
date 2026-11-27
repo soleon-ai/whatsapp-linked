@@ -17,7 +17,7 @@
 //
 // stdout carries the MCP protocol: every log goes to stderr.
 
-import makeWASocket, { BufferJSON, DisconnectReason, initAuthCreds, proto } from 'baileys';
+import makeWASocket, { Browsers, BufferJSON, DisconnectReason, initAuthCreds, proto } from 'baileys';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -160,6 +160,7 @@ let sockOpen = false;
 let idleTimer = null;
 let pairing = null; // { code, startedAt }
 let linkLost = null; // reason text when WhatsApp ended the link
+let lastClose = null; // { code, message, at } of the last closed connection, for diagnosis
 
 function touch() {
   clearTimeout(idleTimer);
@@ -174,7 +175,7 @@ function startSocket() {
   closeSocket();
   const s = makeWASocket({
     auth: authState(), logger: waLogger, printQRInTerminal: false, markOnlineOnConnect: false,
-    syncFullHistory: false, shouldSyncHistoryMessage: () => false, browser: ['Soleon', 'Chrome', '1.0'],
+    syncFullHistory: false, shouldSyncHistoryMessage: () => false, browser: Browsers.macOS('Chrome'),
   });
   sock = s;
   s.ev.on('creds.update', () => scheduleSave());
@@ -188,15 +189,19 @@ function startSocket() {
     if (u.connection === 'close') {
       sockOpen = false;
       const code = u.lastDisconnect?.error?.output?.statusCode;
+      lastClose = { code, message: String(u.lastDisconnect?.error?.message || ''), at: new Date().toISOString() };
+      log.warn({ code, message: lastClose.message, pairing: !!pairing }, 'connection closed');
       if (code === DisconnectReason.loggedOut) {
         linkLost = 'WhatsApp ended this link (the device was removed on the phone, or the phone was unused for too long).';
         pairing = null; auth = null; sock = null;
         await deleteRow();
         return;
       }
-      // After pairing WhatsApp asks for a restart (515); reconnect while a pairing or a call is waiting.
-      if (pairing || code === DisconnectReason.restartRequired) { await flushSave(); startSocket(); }
-      else sock = null;
+      // After the phone accepts the code, WhatsApp asks for a restart (515): reconnect with the new keys.
+      if (code === DisconnectReason.restartRequired) { await flushSave(); startSocket(); return; }
+      // Any other close while waiting for the phone ends that code: a new connection can't finish it.
+      if (pairing && !auth?.creds?.registered) { pairing = null; linkLost = 'The linking code expired before the phone finished. Ask for a new code.'; }
+      sock = null;
     }
   });
   return s;
@@ -259,7 +264,8 @@ server.registerTool('link_my_whatsapp', {
     return text(`Your WhatsApp is linked${row?.linked_at ? ` (since ${new Date(row.linked_at).toISOString().slice(0, 10)})` : ''}. Nothing to do.`);
   }
   if (pairing && Date.now() - pairing.startedAt < PAIRING_TTL_MS) {
-    return text(`Still waiting for the phone. Code: ${pairing.code}. On your phone: WhatsApp > Settings > Linked devices > Link a device > "Link with phone number instead", then type the code.`);
+    const why = lastClose ? ` (last connection note: ${lastClose.code ?? 'none'} ${lastClose.message})` : '';
+    return text(`Still waiting for the phone${why}. Code: ${pairing.code}. On your phone: WhatsApp > Settings > Linked devices > Link a device > "Link with phone number instead", then type the code.`);
   }
   auth = { creds: initAuthCreds(), keys: {} };
   pairing = null;
@@ -267,9 +273,8 @@ server.registerTool('link_my_whatsapp', {
   try {
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('timeout')), 15_000);
-      s.ev.on('connection.update', (u) => { if (u.qr || u.connection === 'connecting') { clearTimeout(t); resolve(); } });
+      s.ev.on('connection.update', (u) => { if (u.qr) { clearTimeout(t); resolve(); } });
     });
-    await new Promise((r) => setTimeout(r, 1500));
     const raw = await s.requestPairingCode(NUMBER);
     const code = raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw;
     pairing = { code, startedAt: Date.now() };
