@@ -13,7 +13,7 @@
 //                     a restart of the host can then lose the link, which means linking again)
 //   LINK_STORE_KEY    optional: an extra secret mixed into the encryption key
 //   ALLOWED_GROUPS    group names, separated by "|"; sends to any other group are refused.
-//                     Test build: defaults to "Soleon test", so nothing can reach a real group.
+//                     Test build: defaults to "Soleon test" and "Test group", so nothing can reach a real group.
 //
 // stdout carries the MCP protocol: every log goes to stderr.
 
@@ -28,14 +28,14 @@ import path from 'node:path';
 import os from 'node:os';
 
 const log = pino({ level: process.env.LOG_LEVEL || 'warn' }, pino.destination(2));
-const waLogger = pino({ level: 'silent' });
+const waLogger = pino({ level: process.env.WA_LOG_LEVEL || 'silent' }, pino.destination(2));
 
 const NUMBER = (process.env.WHATSAPP_NUMBER || '').replace(/\D/g, '');
 const PASSPHRASE = process.env.LINK_PASSPHRASE || '';
 const STORE_URL = process.env.LINK_STORE_URL || '';
 const STORE_DIR = process.env.LINK_STORE_DIR || path.join(os.tmpdir(), 'whatsapp-linked');
 const STORE_KEY = process.env.LINK_STORE_KEY || '';
-const ALLOWED = (process.env.ALLOWED_GROUPS || 'Soleon test').split('|').map((s) => s.trim()).filter(Boolean);
+const ALLOWED = (process.env.ALLOWED_GROUPS || 'Soleon test|Test group').split('|').map((s) => s.trim()).filter(Boolean);
 
 const CONNECT_WAIT_MS = 20_000; // tool calls have 30 s on Soleon's repo host
 const IDLE_CLOSE_MS = 120_000; // close the WhatsApp connection after 2 minutes without a call

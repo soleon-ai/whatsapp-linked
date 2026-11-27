@@ -27,7 +27,7 @@ Optional, for whoever runs the server:
 
 | Variable | What it is |
 |---|---|
-| `ALLOWED_GROUPS` | Group names separated by `|`. Sends to any other group are refused. Defaults to `Soleon test` in this test build. |
+| `ALLOWED_GROUPS` | Group names separated by `|`. Sends to any other group are refused. Defaults to `Soleon test` and `Test group` in this test build. |
 | `LINK_STORE_URL` | A Postgres URL for saved links. Without it, links are saved as files in the temp folder, and a restart of the host means linking again. |
 | `LINK_STORE_DIR` | The folder for saved links when there is no Postgres URL. |
 | `LINK_STORE_KEY` | An extra secret mixed into the encryption key. |
