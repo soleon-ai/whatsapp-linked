@@ -3,7 +3,7 @@
 // One person's WhatsApp, linked as a device (like WhatsApp Web), per process. Soleon's repo host runs one warm
 // process per credential set, so each person's link lives in its own process.
 //
-// Three tools, nothing else: link_my_whatsapp, my_whatsapp_groups, send_to_whatsapp_group.
+// Tools: link_my_whatsapp, my_whatsapp_groups, send_to_whatsapp_group, and link_status (diagnosis, read only).
 // It never reads messages, never messages a person one to one, never changes a group.
 //
 // Credentials (environment):
@@ -28,7 +28,22 @@ import path from 'node:path';
 import os from 'node:os';
 
 const log = pino({ level: process.env.LOG_LEVEL || 'warn' }, pino.destination(2));
-const waLogger = pino({ level: process.env.WA_LOG_LEVEL || 'silent' }, pino.destination(2));
+// Diagnosis: the last 60 connection events and WhatsApp library messages, readable through link_status.
+const PROCESS_STARTED = new Date().toISOString();
+const events = [];
+function note(e) { events.push({ t: new Date().toISOString().slice(11, 19), ...e }); if (events.length > 60) events.shift(); }
+const WA_INTERESTING = /pair|stream|connect|close|error|logout|login|qr|success|fail|restart|ban|block|conflict/i;
+const waLogger = pino({ level: 'debug' }, {
+  write(line) {
+    try {
+      const o = JSON.parse(line);
+      if (o.level >= 40 || WA_INTERESTING.test(o.msg || '')) {
+        note({ src: 'wa', level: o.level, msg: String(o.msg || '').slice(0, 160), code: o.fullErrorNode?.attrs?.code || o.err?.output?.statusCode });
+      }
+    } catch { /* not JSON */ }
+    if (process.env.WA_LOG_LEVEL) process.stderr.write(line);
+  },
+});
 
 const NUMBER = (process.env.WHATSAPP_NUMBER || '').replace(/\D/g, '');
 const PASSPHRASE = process.env.LINK_PASSPHRASE || '';
@@ -182,6 +197,7 @@ function startSocket() {
   s.ev.on('connection.update', async (u) => {
     if (s !== sock) return;
     if (u.connection === 'open') {
+      note({ src: 'conn', connection: 'open', registered: !!auth?.creds?.registered });
       sockOpen = true;
       if (pairing) { pairing = null; linkLost = null; }
       await flushSave();
@@ -190,6 +206,7 @@ function startSocket() {
       sockOpen = false;
       const code = u.lastDisconnect?.error?.output?.statusCode;
       lastClose = { code, message: String(u.lastDisconnect?.error?.message || ''), at: new Date().toISOString() };
+      note({ src: 'conn', connection: 'close', code, message: lastClose.message.slice(0, 160), pairing: !!pairing });
       log.warn({ code, message: lastClose.message, pairing: !!pairing }, 'connection closed');
       if (code === DisconnectReason.loggedOut) {
         linkLost = 'WhatsApp ended this link (the device was removed on the phone, or the phone was unused for too long).';
@@ -337,6 +354,22 @@ server.registerTool('send_to_whatsapp_group', {
   await flushSave();
   touch();
   return text(`Sent to "${g.name}" at ${new Date().toISOString().slice(11, 16)} UTC: "${message.split('\n')[0].slice(0, 80)}"`);
+});
+
+server.registerTool('link_status', {
+  description: 'Check where linking stands and what WhatsApp last reported. Use after the person typed the linking code, '
+    + 'or when linking or sending failed. Never sends anything.',
+  inputSchema: {},
+}, async () => {
+  const lines = [
+    `Server process: ${process.pid}, started ${PROCESS_STARTED}.`,
+    `Linked: ${auth?.creds?.registered ? 'yes' : 'no'}. Connection open: ${sockOpen ? 'yes' : 'no'}.`,
+    `Pairing code waiting: ${pairing ? `${pairing.code}, issued ${Math.round((Date.now() - pairing.startedAt) / 1000)} s ago` : 'none'}.`,
+    linkLost ? `Last problem: ${linkLost}` : 'Last problem: none recorded.',
+    'Recent events (UTC):',
+    ...(events.length ? events.slice(-30).map((e) => `${e.t} ${e.src} ${[e.connection, e.code, e.msg, e.message, e.pairing !== undefined ? `pairing=${e.pairing}` : '', e.registered !== undefined ? `registered=${e.registered}` : ''].filter((x) => x !== undefined && x !== '').join(' | ')}`) : ['none yet in this process']),
+  ];
+  return text(lines.join('\n'));
 });
 
 const shutdown = async () => { await flushSave(); closeSocket(); if (pool) await pool.end().catch(() => {}); process.exit(0); };
