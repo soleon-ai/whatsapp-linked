@@ -3,8 +3,11 @@
 // One person's WhatsApp, linked as a device (like WhatsApp Web), per process. Soleon's repo host runs one warm
 // process per credential set, so each person's link lives in its own process.
 //
-// Tools: link_my_whatsapp, my_whatsapp_groups, send_to_whatsapp_group, and link_status (diagnosis, read only).
-// It never reads messages, never messages a person one to one, never changes a group.
+// Tools: link_my_whatsapp, unlink_my_whatsapp, approve_whatsapp_chat, remove_approved_chat, my_approved_chats,
+// send_to_whatsapp_group, and link_status (diagnosis, read only).
+// Each person keeps their own list of approved chats: the agent only ever sees and sends to chats on that list.
+// It never lists the person's other chats, never reads messages, never messages a person one to one, never shows
+// members or phone numbers, and never changes a group.
 //
 // Credentials (environment):
 //   WHATSAPP_NUMBER   per person: their WhatsApp number with country code, digits only (e.g. 15551234567)
@@ -12,8 +15,9 @@
 //   LINK_STORE_URL    optional: Postgres URL for the link store (unset: files in LINK_STORE_DIR, default the temp folder;
 //                     a restart of the host can then lose the link, which means linking again)
 //   LINK_STORE_KEY    optional: an extra secret mixed into the encryption key
-//   ALLOWED_GROUPS    group names, separated by "|"; sends to any other group are refused.
-//                     Test build: defaults to "Soleon test" and "Test group", so nothing can reach a real group.
+//   CHAT_NAME_PATTERN optional, per agent: a regular expression a chat's name must match to be approved or sent to
+//                     (e.g. "new york|nyc" so the New York agent can't use another city's chats). Matched against the
+//                     name in lower case. Test build default: only "soleon test" and "test group".
 //
 // stdout carries the MCP protocol: every log goes to stderr.
 
@@ -50,7 +54,12 @@ const PASSPHRASE = process.env.LINK_PASSPHRASE || '';
 const STORE_URL = process.env.LINK_STORE_URL || '';
 const STORE_DIR = process.env.LINK_STORE_DIR || path.join(os.tmpdir(), 'whatsapp-linked');
 const STORE_KEY = process.env.LINK_STORE_KEY || '';
-const ALLOWED = (process.env.ALLOWED_GROUPS || 'Soleon test|Test group').split('|').map((s) => s.trim()).filter(Boolean);
+let NAME_PATTERN = null;
+try { NAME_PATTERN = new RegExp(process.env.CHAT_NAME_PATTERN || '^(soleon test|test group)$', 'i'); } catch { NAME_PATTERN = /^(soleon test|test group)$/i; }
+const MAX_APPROVED = 25;
+// Names are compared loosely: case, emoji, punctuation and extra spaces don't matter.
+const norm = (n) => String(n || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const nameAllowed = (n) => NAME_PATTERN.test(norm(n)) || NAME_PATTERN.test(String(n || '').trim().toLowerCase());
 
 const CONNECT_WAIT_MS = 20_000; // tool calls have 30 s on Soleon's repo host
 const IDLE_CLOSE_MS = 120_000; // close the WhatsApp connection after 2 minutes without a call
@@ -91,12 +100,13 @@ async function db() {
     await pool.query(`create table if not exists whatsapp_links (
       owner_key text primary key, sealed text not null, linked boolean not null default false,
       linked_at timestamptz, updated_at timestamptz not null default now())`);
+    await pool.query('alter table whatsapp_links add column if not exists approved text');
   }
   return pool;
 }
 async function loadRow() {
   if (STORE_URL) {
-    const r = await (await db()).query('select sealed, linked, linked_at from whatsapp_links where owner_key = $1', [ownerKey()]);
+    const r = await (await db()).query('select sealed, linked, linked_at, approved from whatsapp_links where owner_key = $1', [ownerKey()]);
     return r.rows[0] || null;
   }
   try { return JSON.parse(await fs.readFile(path.join(STORE_DIR, `${ownerKey()}.json`), 'utf8')); } catch { return null; }
@@ -113,7 +123,23 @@ async function saveRow(sealed, linked) {
   await fs.mkdir(STORE_DIR, { recursive: true, mode: 0o700 });
   const prev = await loadRow();
   const linked_at = linked ? (prev?.linked_at || new Date().toISOString()) : null;
-  await fs.writeFile(path.join(STORE_DIR, `${ownerKey()}.json`), JSON.stringify({ sealed, linked, linked_at }), { mode: 0o600 });
+  await fs.writeFile(path.join(STORE_DIR, `${ownerKey()}.json`), JSON.stringify({ sealed, linked, linked_at, approved: prev?.approved || null }), { mode: 0o600 });
+}
+// The approved chats are sealed like the link, so their names aren't readable in the store either.
+async function loadApproved() {
+  const row = await loadRow();
+  if (!row?.approved) return [];
+  try { return open(row.approved); } catch { return []; }
+}
+async function saveApproved(list) {
+  const sealed = seal(list);
+  if (STORE_URL) {
+    await (await db()).query('update whatsapp_links set approved = $2, updated_at = now() where owner_key = $1', [ownerKey(), sealed]);
+    return;
+  }
+  const prev = await loadRow();
+  if (!prev) return;
+  await fs.writeFile(path.join(STORE_DIR, `${ownerKey()}.json`), JSON.stringify({ ...prev, approved: sealed }), { mode: 0o600 });
 }
 async function deleteRow() {
   if (STORE_URL) await (await db()).query('delete from whatsapp_links where owner_key = $1', [ownerKey()]);
@@ -253,19 +279,16 @@ async function listGroups(s) {
   const all = await s.groupFetchAllParticipating();
   return Object.entries(all).map(([jid, g]) => ({ jid, name: (g.subject || '').trim(), size: g.participants?.length || 0 }));
 }
-function rank(groups, wanted) {
-  const w = (wanted || '').trim().toLowerCase();
-  if (!w) return [...groups].sort((a, b) => a.name.localeCompare(b.name));
-  const score = (n) => { const x = n.toLowerCase(); return x === w ? 0 : x.startsWith(w) ? 1 : x.includes(w) ? 2 : 9; };
-  return groups.map((g) => ({ ...g, s: score(g.name) })).filter((g) => g.s < 9).sort((a, b) => a.s - b.s || a.name.localeCompare(b.name));
-}
+// Only an exact (loose) name match: never suggest other names, so the person's other chats stay unseen.
+const exactMatches = (groups, wanted) => groups.filter((g) => norm(g.name) === norm(wanted));
+const findApproved = (list, wanted) => list.filter((c) => norm(c.name) === norm(wanted));
 
 const recentSends = new Map(); // `${jid}\n${message}` -> time
 
 // ---------- tools ----------
 
 const text = (t) => ({ content: [{ type: 'text', text: t }] });
-const server = new McpServer({ name: 'whatsapp-linked', version: '0.1.0' });
+const server = new McpServer({ name: 'whatsapp-linked', version: '0.6.0' });
 
 server.registerTool('link_my_whatsapp', {
   description: 'Link my WhatsApp so you can send for me. Use only when the person asked to send and their WhatsApp '
@@ -305,57 +328,120 @@ server.registerTool('link_my_whatsapp', {
   }
 });
 
-server.registerTool('my_whatsapp_groups', {
-  description: 'Which WhatsApp groups am I in that match this name? Use before sending, to name the right group. '
-    + 'Lists group names and member counts only, best match first. Never sends anything.',
-  inputSchema: { name_contains: z.string().optional().describe('Part of the group name, e.g. a campaign or area name. Leave out to list all.') },
+server.registerTool('my_approved_chats', {
+  description: 'Which WhatsApp chats has this person approved for me to send to? Use before sending, to name the '
+    + 'right chat, and when they ask what I can use. Lists only chats on their approved list, never their other chats. '
+    + 'Never sends anything.',
+  inputSchema: { name_contains: z.string().optional().describe('Part of the chat name, e.g. a city or "TLA". Leave out to list all approved chats.') },
 }, async ({ name_contains }) => {
+  const problem = configProblem();
+  if (problem) return text(problem);
+  const list = await loadApproved();
+  if (!list.length) return text('No approved chats yet. The person adds one by giving its exact name, for example "approve the chat Oppizi - TLA New York".');
+  const w = norm(name_contains);
+  const shown = w ? list.filter((c) => norm(c.name).includes(w)) : list;
+  if (!shown.length) return text(`None of the approved chats has "${name_contains}" in its name. Approved: ${list.map((c) => c.name).join('; ')}.`);
+  return text(shown.map((c, i) => `${i + 1}. ${c.name}`).join('\n'));
+});
+
+server.registerTool('approve_whatsapp_chat', {
+  description: 'Add one WhatsApp group chat to this person\'s approved list, so I can send to it for them. Use only '
+    + 'when the person whose WhatsApp it is asks to approve a chat and gives its name. The name must match the group\'s '
+    + 'name exactly (case and emoji don\'t matter); nothing is suggested if it doesn\'t. Never sends anything.',
+  inputSchema: { chat_name: z.string().min(1).describe('The group chat\'s exact name, as it shows in WhatsApp.') },
+}, async ({ chat_name }) => {
+  if (!nameAllowed(chat_name)) return text(`Not approved. This agent is limited to certain chats, and "${chat_name}" isn't one of them.`);
+  const list = await loadApproved();
+  if (findApproved(list, chat_name).length) return text(`"${chat_name}" is already on your approved list.`);
+  if (list.length >= MAX_APPROVED) return text(`Not approved. Your list already has ${MAX_APPROVED} chats; remove one first.`);
   const c = await connected();
-  if (c.error) return text(c.error);
-  const groups = rank(await listGroups(c.sock), name_contains).slice(0, 20);
+  if (c.error) return text(`Not approved. ${c.error}`);
+  const matches = exactMatches(await listGroups(c.sock), chat_name);
   touch();
-  if (!groups.length) return text(name_contains ? `No WhatsApp group of yours has "${name_contains}" in its name.` : 'You are in no WhatsApp groups.');
-  return text(groups.map((g, i) => `${i + 1}. ${g.name} (${g.size} members)`).join('\n'));
+  if (!matches.length) return text(`Not approved. You're in no WhatsApp group called "${chat_name}". Check the exact name in WhatsApp.`);
+  if (matches.length > 1) return text(`Not approved. ${matches.length} of your groups are called "${chat_name}". Rename one in WhatsApp, then try again.`);
+  const g = matches[0];
+  if (!nameAllowed(g.name)) return text(`Not approved. This agent is limited to certain chats, and "${g.name}" isn't one of them.`);
+  list.push({ name: g.name, jid: g.jid, added_at: new Date().toISOString() });
+  await saveApproved(list);
+  return text(`Approved: "${g.name}". I can now send to it when you say "send". Your approved chats: ${list.map((x) => x.name).join('; ')}.`);
+});
+
+server.registerTool('remove_approved_chat', {
+  description: 'Take one chat off this person\'s approved list, so I can no longer send to it. Use when the person whose '
+    + 'WhatsApp it is asks. Never sends anything and doesn\'t change the chat itself.',
+  inputSchema: {
+    // A recognised target name (Soleon's safety check requires one for removals): the chat to take off the list.
+    channel: z.string().min(1).describe('The approved chat\'s name, as my_approved_chats lists it.'),
+  },
+}, async ({ channel }) => {
+  const problem = configProblem();
+  if (problem) return text(problem);
+  const list = await loadApproved();
+  const hit = findApproved(list, channel);
+  if (!hit.length) return text(`"${channel}" isn't on your approved list. Approved: ${list.length ? list.map((c) => c.name).join('; ') : 'none'}.`);
+  const rest = list.filter((c) => !hit.includes(c));
+  await saveApproved(rest);
+  return text(`Removed "${hit[0].name}" from your approved chats. ${rest.length ? `Still approved: ${rest.map((c) => c.name).join('; ')}.` : 'No approved chats left.'}`);
 });
 
 server.registerTool('send_to_whatsapp_group', {
-  description: 'Send this exact message to this WhatsApp group, as me. Use only after the person whose WhatsApp it is '
-    + 'said "send" to this message in this conversation. Send only the message itself, never notes meant for them. '
-    + 'If the group name matches more than one group, nothing is sent: ask which one.',
+  description: 'Send this exact message to one of this person\'s approved WhatsApp chats, as them. Use only after the '
+    + 'person whose WhatsApp it is said "send" to this message in this conversation. Send only the message itself, '
+    + 'never notes meant for them. Only chats on their approved list can be used.',
   inputSchema: {
     // Named `to` because Soleon's safety check only lets a sending tool run when it names its exact target
     // in an argument it recognises (to, recipient, channel, *_id ...); `group_name` was refused.
-    to: z.string().min(1).describe('The WhatsApp group to send to: its name exactly as my_whatsapp_groups lists it.'),
+    to: z.string().min(1).describe('The approved chat to send to: its name exactly as my_approved_chats lists it.'),
     message: z.string().min(1).max(4000).describe('The exact message to post.'),
-    send_again: z.boolean().optional().describe('Only when the person confirmed sending the same message to the same group again.'),
+    send_again: z.boolean().optional().describe('Only when the person confirmed sending the same message to the same chat again.'),
   },
-}, async ({ to: group_name, message, send_again }) => {
-  const c = await connected();
-  if (c.error) return text(`Not sent. ${c.error}`);
-  const matches = rank(await listGroups(c.sock), group_name);
-  const exact = matches.filter((g) => g.name.toLowerCase() === group_name.trim().toLowerCase());
-  const pick = exact.length ? exact : matches;
-  if (!pick.length) return text(`Not sent. No group of yours is called "${group_name}". Check the name with my_whatsapp_groups.`);
-  if (pick.length > 1) return text(`Not sent. "${group_name}" matches ${pick.length} groups: ${pick.slice(0, 5).map((g) => g.name).join('; ')}. Ask which one.`);
-  const g = pick[0];
-  if (ALLOWED.length && !ALLOWED.some((a) => a.toLowerCase() === g.name.toLowerCase())) {
-    return text(`Not sent. Sending is limited to these groups while this is being tested: ${ALLOWED.join('; ')}.`);
-  }
+}, async ({ to, message, send_again }) => {
+  const problem = configProblem();
+  if (problem) return text(`Not sent. ${problem}`);
+  const list = await loadApproved();
+  const hit = findApproved(list, to);
+  if (!hit.length) return text(`Not sent. "${to}" isn't on your approved chats (${list.length ? list.map((c) => c.name).join('; ') : 'none yet'}). Ask the person to approve it first, by its exact name.`);
+  const g = hit[0];
+  if (!nameAllowed(g.name)) return text(`Not sent. This agent is limited to certain chats, and "${g.name}" isn't one of them.`);
   const key = `${g.jid}\n${message}`;
   const last = recentSends.get(key);
   if (last && Date.now() - last < REPEAT_WINDOW_MS && !send_again) {
     return text(`Not sent. This exact message went to "${g.name}" ${Math.round((Date.now() - last) / 60000)} minutes ago. Ask before sending it again.`);
   }
+  const c = await connected();
+  if (c.error) return text(`Not sent. ${c.error}`);
   try {
     await c.sock.sendMessage(g.jid, { text: message });
   } catch (e) {
     log.error({ err: e.message }, 'send failed');
-    return text('Not sent. WhatsApp refused the message. Copy it by hand this time.');
+    return text('Not sent. WhatsApp refused the message (the person may have left the chat). Copy it by hand this time.');
   }
   recentSends.set(key, Date.now());
   await flushSave();
   touch();
   return text(`Sent to "${g.name}" at ${new Date().toISOString().slice(11, 16)} UTC: "${message.split('\n')[0].slice(0, 80)}"`);
+});
+
+server.registerTool('unlink_my_whatsapp', {
+  description: 'Disconnect this person\'s WhatsApp from me: logs this device out of their WhatsApp and deletes the '
+    + 'saved link and their approved chats. Use only when the person whose WhatsApp it is asks to disconnect or unlink.',
+  inputSchema: {},
+}, async () => {
+  const problem = configProblem();
+  if (problem) return text(problem);
+  if (!auth) { const a = await loadAuth(); auth = a === 'unreadable' ? null : a; }
+  if (!auth?.creds?.registered) { await deleteRow(); auth = null; return text('Your WhatsApp isn\'t linked, so there was nothing to disconnect. Any saved data is deleted.'); }
+  let loggedOut = false;
+  try {
+    const c = await connected();
+    if (c.sock) { await c.sock.logout(); loggedOut = true; }
+  } catch (e) { log.warn({ err: e.message }, 'logout failed'); }
+  closeSocket(); pairing = null; auth = null; linkLost = null;
+  await deleteRow();
+  return text(loggedOut
+    ? 'Done: your WhatsApp is disconnected, and your saved link and approved chats are deleted.'
+    : 'Your saved link and approved chats are deleted, but WhatsApp didn\'t answer. To be sure, on your phone: WhatsApp > Settings > Linked devices, tap this device, Log out.');
 });
 
 server.registerTool('link_status', {
