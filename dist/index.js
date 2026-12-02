@@ -21,7 +21,7 @@
 //
 // stdout carries the MCP protocol: every log goes to stderr.
 
-import makeWASocket, { Browsers, BufferJSON, DisconnectReason, initAuthCreds, proto } from 'baileys';
+import makeWASocket, { Browsers, BufferJSON, DisconnectReason, fetchLatestWaWebVersion, initAuthCreds, proto } from 'baileys';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -65,6 +65,18 @@ const CONNECT_WAIT_MS = 20_000; // tool calls have 30 s on Soleon's repo host
 const IDLE_CLOSE_MS = 120_000; // close the WhatsApp connection after 2 minutes without a call
 const PAIRING_TTL_MS = 3 * 60_000; // how long a pairing code is offered before a new one is needed
 const REPEAT_WINDOW_MS = 15 * 60_000; // the same message to the same group inside this window needs send_again
+
+// WhatsApp refuses an out-of-date WhatsApp Web version with 405 "Connection Failure", and the version built into
+// the library goes stale within weeks (it did by 2 Dec 2026). So ask WhatsApp for the current one at start, again
+// after a 405, and fall back to the built-in one if that lookup fails.
+let waVersion; // undefined: the library's built-in version
+async function refreshWaVersion() {
+  try {
+    const r = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(5000) });
+    if (Array.isArray(r?.version) && r.version.length === 3) { waVersion = r.version; note({ src: 'wa', msg: `web version ${r.version.join('.')}` }); }
+  } catch (e) { note({ src: 'wa', msg: `web version lookup failed: ${String(e?.message || e).slice(0, 80)}` }); }
+}
+await refreshWaVersion();
 
 function configProblem() {
   if (!NUMBER || NUMBER.length < 8) return 'Your WhatsApp number is missing from your connection. Reconnect WhatsApp and enter it with the country code.';
@@ -215,7 +227,7 @@ function closeSocket() {
 function startSocket() {
   closeSocket();
   const s = makeWASocket({
-    auth: authState(), logger: waLogger, printQRInTerminal: false, markOnlineOnConnect: false,
+    version: waVersion, auth: authState(), logger: waLogger, printQRInTerminal: false, markOnlineOnConnect: false,
     syncFullHistory: false, shouldSyncHistoryMessage: () => false, browser: Browsers.macOS('Chrome'),
   });
   sock = s;
@@ -234,6 +246,7 @@ function startSocket() {
       lastClose = { code, message: String(u.lastDisconnect?.error?.message || ''), at: new Date().toISOString() };
       note({ src: 'conn', connection: 'close', code, message: lastClose.message.slice(0, 160), pairing: !!pairing });
       log.warn({ code, message: lastClose.message, pairing: !!pairing }, 'connection closed');
+      if (code === 405) refreshWaVersion(); // out-of-date WhatsApp Web version: the next connection uses the new one
       if (code === DisconnectReason.loggedOut) {
         linkLost = 'WhatsApp ended this link (the device was removed on the phone, or the phone was unused for too long).';
         pairing = null; auth = null; sock = null;
@@ -288,12 +301,12 @@ const recentSends = new Map(); // `${jid}\n${message}` -> time
 // ---------- tools ----------
 
 const text = (t) => ({ content: [{ type: 'text', text: t }] });
-const server = new McpServer({ name: 'whatsapp-linked', version: '0.6.0' });
+const server = new McpServer({ name: 'whatsapp-linked', version: '0.7.0' });
 
 server.registerTool('link_my_whatsapp', {
-  description: 'Link my WhatsApp so you can send for me. Use only when the person asked to send and their WhatsApp '
-    + 'isn\'t linked or the link was lost. Returns an 8-character code and the steps to type it on their phone; '
-    + 'call it again after they typed it to see whether the link is done. Never sends anything.',
+  description: 'Link my WhatsApp so you can send for me. Use when link_status says this person\'s WhatsApp isn\'t '
+    + 'linked (during setup, or after the link was lost). Returns an 8-character code and the steps to type it on '
+    + 'their phone; call it again after they typed it to see whether the link is done. Never sends anything.',
   inputSchema: {},
 }, async () => {
   const problem = configProblem();
@@ -313,7 +326,10 @@ server.registerTool('link_my_whatsapp', {
   try {
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('timeout')), 15_000);
-      s.ev.on('connection.update', (u) => { if (u.qr) { clearTimeout(t); resolve(); } });
+      s.ev.on('connection.update', (u) => {
+        if (u.qr) { clearTimeout(t); resolve(); }
+        if (u.connection === 'close') { clearTimeout(t); reject(new Error(`closed ${u.lastDisconnect?.error?.output?.statusCode ?? ''}`)); }
+      });
     });
     const raw = await s.requestPairingCode(NUMBER);
     const code = raw.length === 8 ? `${raw.slice(0, 4)}-${raw.slice(4)}` : raw;
@@ -445,13 +461,23 @@ server.registerTool('unlink_my_whatsapp', {
 });
 
 server.registerTool('link_status', {
-  description: 'Check where linking stands and what WhatsApp last reported. Use after the person typed the linking code, '
-    + 'or when linking or sending failed. Never sends anything.',
+  description: 'Is this person\'s WhatsApp linked? Use at the start of every conversation, before anything else, '
+    + 'and when linking or sending failed. The first line is the answer; the rest is diagnosis for whoever runs the '
+    + 'server, not for the person. Never sends anything.',
   inputSchema: {},
+  annotations: { readOnlyHint: true },
 }, async () => {
+  const problem = configProblem();
+  if (problem) return text(`Not set up: ${problem}`);
+  if (!auth) { const a = await loadAuth(); auth = a === 'unreadable' ? null : a; }
+  const linked = !!auth?.creds?.registered;
   const lines = [
+    linked ? 'Linked: yes. WhatsApp is set up for this person.'
+      : pairing ? `Linked: not yet. A linking code is waiting for the phone (${pairing.code}).`
+      : 'Linked: no. Use link_my_whatsapp to give the person a linking code.',
+    '',
     `Server process: ${process.pid}, started ${PROCESS_STARTED}.`,
-    `Linked: ${auth?.creds?.registered ? 'yes' : 'no'}. Connection open: ${sockOpen ? 'yes' : 'no'}.`,
+    `Connection open: ${sockOpen ? 'yes' : 'no'}. WhatsApp Web version: ${waVersion ? waVersion.join('.') : 'built-in'}.`,
     `Pairing code waiting: ${pairing ? `${pairing.code}, issued ${Math.round((Date.now() - pairing.startedAt) / 1000)} s ago` : 'none'}.`,
     linkLost ? `Last problem: ${linkLost}` : 'Last problem: none recorded.',
     'Recent events (UTC):',
