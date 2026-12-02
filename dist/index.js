@@ -301,6 +301,8 @@ const recentSends = new Map(); // `${jid}\n${message}` -> time
 // ---------- tools ----------
 
 const text = (t) => ({ content: [{ type: 'text', text: t }] });
+// A failure of the server or of WhatsApp (not a refusal the person can fix): flagged so Soleon's trace shows it as an error.
+const fail = (t) => ({ ...text(t), isError: true });
 const server = new McpServer({ name: 'whatsapp-linked', version: '0.7.0' });
 
 server.registerTool('link_my_whatsapp', {
@@ -310,7 +312,7 @@ server.registerTool('link_my_whatsapp', {
   inputSchema: {},
 }, async () => {
   const problem = configProblem();
-  if (problem) return text(problem);
+  if (problem) return fail(problem);
   if (!auth) { const a = await loadAuth(); auth = a === 'unreadable' ? null : a; }
   if (auth?.creds?.registered) {
     const row = await loadRow();
@@ -340,7 +342,7 @@ server.registerTool('link_my_whatsapp', {
   } catch (e) {
     log.error({ err: e.message }, 'pairing failed');
     pairing = null; closeSocket();
-    return text('WhatsApp didn\'t give a code just now. Try again in a minute.');
+    return fail(`WhatsApp didn't give a code just now. Try again in a minute. (Detail for support: ${e.message}.)`);
   }
 });
 
@@ -351,7 +353,7 @@ server.registerTool('my_approved_chats', {
   inputSchema: { name_contains: z.string().optional().describe('Part of the chat name, e.g. a city or "TLA". Leave out to list all approved chats.') },
 }, async ({ name_contains }) => {
   const problem = configProblem();
-  if (problem) return text(problem);
+  if (problem) return fail(problem);
   const list = await loadApproved();
   if (!list.length) return text('No approved chats yet. The person adds one by giving its exact name, for example "approve the chat Oppizi - TLA New York".');
   const w = norm(name_contains);
@@ -371,7 +373,7 @@ server.registerTool('approve_whatsapp_chat', {
   if (findApproved(list, chat_name).length) return text(`"${chat_name}" is already on your approved list.`);
   if (list.length >= MAX_APPROVED) return text(`Not approved. Your list already has ${MAX_APPROVED} chats; remove one first.`);
   const c = await connected();
-  if (c.error) return text(`Not approved. ${c.error}`);
+  if (c.error) return fail(`Not approved. ${c.error}`);
   const matches = exactMatches(await listGroups(c.sock), chat_name);
   touch();
   if (!matches.length) return text(`Not approved. You're in no WhatsApp group called "${chat_name}". Check the exact name in WhatsApp.`);
@@ -392,7 +394,7 @@ server.registerTool('remove_approved_chat', {
   },
 }, async ({ channel }) => {
   const problem = configProblem();
-  if (problem) return text(problem);
+  if (problem) return fail(problem);
   const list = await loadApproved();
   const hit = findApproved(list, channel);
   if (!hit.length) return text(`"${channel}" isn't on your approved list. Approved: ${list.length ? list.map((c) => c.name).join('; ') : 'none'}.`);
@@ -414,7 +416,7 @@ server.registerTool('send_to_whatsapp_group', {
   },
 }, async ({ to, message, send_again }) => {
   const problem = configProblem();
-  if (problem) return text(`Not sent. ${problem}`);
+  if (problem) return fail(`Not sent. ${problem}`);
   const list = await loadApproved();
   const hit = findApproved(list, to);
   if (!hit.length) return text(`Not sent. "${to}" isn't on your approved chats (${list.length ? list.map((c) => c.name).join('; ') : 'none yet'}). Ask the person to approve it first, by its exact name.`);
@@ -426,12 +428,12 @@ server.registerTool('send_to_whatsapp_group', {
     return text(`Not sent. This exact message went to "${g.name}" ${Math.round((Date.now() - last) / 60000)} minutes ago. Ask before sending it again.`);
   }
   const c = await connected();
-  if (c.error) return text(`Not sent. ${c.error}`);
+  if (c.error) return fail(`Not sent. ${c.error}`);
   try {
     await c.sock.sendMessage(g.jid, { text: message });
   } catch (e) {
     log.error({ err: e.message }, 'send failed');
-    return text('Not sent. WhatsApp refused the message (the person may have left the chat). Copy it by hand this time.');
+    return fail('Not sent. WhatsApp refused the message (the person may have left the chat). Copy it by hand this time.');
   }
   recentSends.set(key, Date.now());
   await flushSave();
@@ -445,7 +447,7 @@ server.registerTool('unlink_my_whatsapp', {
   inputSchema: {},
 }, async () => {
   const problem = configProblem();
-  if (problem) return text(problem);
+  if (problem) return fail(problem);
   if (!auth) { const a = await loadAuth(); auth = a === 'unreadable' ? null : a; }
   if (!auth?.creds?.registered) { await deleteRow(); auth = null; return text('Your WhatsApp isn\'t linked, so there was nothing to disconnect. Any saved data is deleted.'); }
   let loggedOut = false;
@@ -468,7 +470,7 @@ server.registerTool('link_status', {
   annotations: { readOnlyHint: true },
 }, async () => {
   const problem = configProblem();
-  if (problem) return text(`Not set up: ${problem}`);
+  if (problem) return fail(`Not set up: ${problem}`);
   if (!auth) { const a = await loadAuth(); auth = a === 'unreadable' ? null : a; }
   const linked = !!auth?.creds?.registered;
   const lines = [
